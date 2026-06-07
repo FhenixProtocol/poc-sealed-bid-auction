@@ -1,6 +1,6 @@
 import hre, { ethers } from "hardhat";
 import { time } from "@nomicfoundation/hardhat-network-helpers";
-import { cofhejs, Encryptable } from "cofhejs/node";
+import { Encryptable } from "@cofhe/sdk";
 
 // Default auction name for tests
 export const DEFAULT_AUCTION_NAME = "Test Auction";
@@ -8,8 +8,10 @@ export const DEFAULT_AUCTION_NAME = "Test Auction";
 export async function deployContracts() {
   const [deployer, seller, bidder1, bidder2, bidder3] = await ethers.getSigners();
 
-  // Initialize cofhe with deployer for initial setup
-  await hre.cofhe.initializeWithHardhatSigner(deployer);
+  // The @cofhe/hardhat-plugin auto-injects the CoFHE mock contracts on the
+  // `test` task. We call deployMocks() explicitly so fixtures are robust even
+  // when invoked outside that task; it is idempotent.
+  await hre.cofhe.mocks.deployMocks();
 
   // Deploy AuctionToken (FHERC20)
   const AuctionToken = await ethers.getContractFactory("AuctionToken");
@@ -98,19 +100,75 @@ export async function createActiveAuctionFixture(auctionName: string = DEFAULT_A
 }
 
 /**
- * Helper to encrypt a bid amount for a specific bidder
+ * Helper to encrypt a bid amount for a specific bidder.
+ *
+ * Uses the @cofhe/sdk client (v0.5.x). `createClientWithBatteries` creates a
+ * client connected to the bidder's signer and generates a self-permit. The ZK
+ * proof produced by `encryptInputs` is bound to the connected account, so the
+ * resulting input is only valid when `bidder` is `msg.sender` of `bid()`.
+ *
  * @param bidder The signer placing the bid
  * @param amount The amount to encrypt (in token base units)
  */
 export async function encryptBidAmount(bidder: any, amount: bigint) {
-  // Initialize cofhejs with the bidder's signer
-  await hre.cofhe.expectResultSuccess(await hre.cofhe.initializeWithHardhatSigner(bidder));
-
-  // Encrypt the amount
-  const encResult = await cofhejs.encrypt([Encryptable.uint64(amount)] as const);
-  const [encryptedInput] = await hre.cofhe.expectResultSuccess(encResult);
-
+  const client = await hre.cofhe.createClientWithBatteries(bidder);
+  const [encryptedInput] = await client.encryptInputs([Encryptable.uint64(amount)]).execute();
   return encryptedInput;
+}
+
+/**
+ * Resolves the decrypted settlement values + Threshold Network proofs for an
+ * auction whose settlement has already been requested.
+ *
+ * Mirrors the production flow: `requestSettlement` marks the encrypted winner
+ * and winning bid `allowPublic`; this helper reads the captured ctHashes via
+ * `getSettlementCtHashes`, then uses `decryptForTx(...).withoutPermit()` (public
+ * decryption) to obtain `{ decryptedValue, signature }` from the (mock) Threshold
+ * Network. Those signatures are the `winnerProof` / `amountProof` accepted by
+ * `finalizeSettlement` via `FHE.verifyDecryptResult`.
+ */
+export async function getSettlementProofs(
+  sealedBidAuction: any,
+  auctionId: bigint | number,
+  signer?: any
+) {
+  const [deployer] = await ethers.getSigners();
+  const client = await hre.cofhe.createClientWithBatteries(signer ?? deployer);
+
+  const [bidderCt, amountCt] = await sealedBidAuction.getSettlementCtHashes(auctionId);
+
+  const winnerRes = await client.decryptForTx(bidderCt).withoutPermit().execute();
+  const amountRes = await client.decryptForTx(amountCt).withoutPermit().execute();
+
+  // eaddress decrypts to a uint160 packed into a bigint -> recover the address
+  const winner = ethers.getAddress(ethers.zeroPadValue(ethers.toBeHex(winnerRes.decryptedValue), 20));
+
+  return {
+    winner,
+    amount: amountRes.decryptedValue,
+    winnerProof: winnerRes.signature,
+    amountProof: amountRes.signature,
+  };
+}
+
+/**
+ * Convenience wrapper: decrypt + submit `finalizeSettlement` in one call.
+ * Returns the contract transaction so callers can assert on emitted events.
+ * `requestSettlement` MUST have been called first.
+ */
+export async function finalizeAuction(
+  sealedBidAuction: any,
+  auctionId: bigint | number,
+  signer?: any
+) {
+  const p = await getSettlementProofs(sealedBidAuction, auctionId, signer);
+  return sealedBidAuction.finalizeSettlement(
+    auctionId,
+    p.winner,
+    p.amount,
+    p.winnerProof,
+    p.amountProof
+  );
 }
 
 /**
@@ -118,7 +176,7 @@ export async function encryptBidAmount(bidder: any, amount: bigint) {
  */
 export async function createAuctionWithBidFixture() {
   const fixture = await createActiveAuctionFixture();
-  const { auctionToken, sealedBidAuction, bidder1, auctionId } = fixture;
+  const { sealedBidAuction, bidder1, auctionId } = fixture;
 
   // Encrypt bid amount for bidder1 (100 tokens with 6 decimals)
   const bidAmount = 100_000000n;
@@ -138,7 +196,7 @@ export async function createAuctionWithBidFixture() {
  */
 export async function createAuctionReadyForSettlementFixture() {
   const fixture = await createActiveAuctionFixture();
-  const { auctionToken, sealedBidAuction, bidder1, bidder2, auctionId, endTime } = fixture;
+  const { sealedBidAuction, bidder1, bidder2, auctionId, endTime } = fixture;
 
   // Place bids from both bidders
   const bidAmount1 = 100_000000n; // 100 tokens

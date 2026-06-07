@@ -1,7 +1,6 @@
 import { expect } from "chai";
 import hre, { ethers } from "hardhat";
 import { time } from "@nomicfoundation/hardhat-network-helpers";
-import { cofhejs, Encryptable } from "cofhejs/node";
 import {
   deployContracts,
   createAuctionFixture,
@@ -9,6 +8,8 @@ import {
   encryptBidAmount,
   createAuctionWithBidFixture,
   createAuctionReadyForSettlementFixture,
+  getSettlementProofs,
+  finalizeAuction,
   DEFAULT_AUCTION_NAME,
 } from "./helpers/setup";
 
@@ -343,7 +344,7 @@ describe("SealedBidAuction", function () {
     });
 
     it("should revert if bidder has already bid", async function () {
-      const { sealedBidAuction, bidder1, auctionId, bidAmount } = await createAuctionWithBidFixture();
+      const { sealedBidAuction, bidder1, auctionId } = await createAuctionWithBidFixture();
 
       // Try to bid again
       const newBidAmount = 200_000000n;
@@ -458,9 +459,17 @@ describe("SealedBidAuction", function () {
     it("should request settlement after auction ends with bids", async function () {
       const { sealedBidAuction, auctionId } = await createAuctionReadyForSettlementFixture();
 
-      await expect(sealedBidAuction.requestSettlement(auctionId))
-        .to.emit(sealedBidAuction, "SettlementRequested")
-        .withArgs(auctionId);
+      // NEW PATTERN: SettlementRequested now carries the captured ciphertext
+      // hashes (highestBidderCtHash, highestBidCtHash). These are dynamic, so we
+      // assert emission and then verify the captured hashes are non-zero.
+      await expect(sealedBidAuction.requestSettlement(auctionId)).to.emit(
+        sealedBidAuction,
+        "SettlementRequested"
+      );
+
+      const [bidderCt, amountCt] = await sealedBidAuction.getSettlementCtHashes(auctionId);
+      expect(bidderCt).to.not.equal(ethers.ZeroHash);
+      expect(amountCt).to.not.equal(ethers.ZeroHash);
     });
 
     it("should change auction status to SettlementRequested", async function () {
@@ -537,40 +546,38 @@ describe("SealedBidAuction", function () {
   });
 
   describe("finalizeSettlement", function () {
+    // NEW PATTERN: finalizeSettlement now takes the client-decrypted winner +
+    // amount plus Threshold Network proofs, verified on-chain via
+    // FHE.verifyDecryptResult. The `finalizeAuction` helper performs the
+    // off-chain decryptForTx step and submits the 5-arg call. There is no longer
+    // an on-chain decryption delay (no isDecryptionReady / DecryptionNotReady).
+
     it("should finalize settlement with correct winner", async function () {
-      const { sealedBidAuction, auctionNFT, auctionId, winner, winningAmount, tokenId } =
+      const { sealedBidAuction, auctionId, winner, winningAmount } =
         await createAuctionReadyForSettlementFixture();
 
-      // Request settlement first
       await sealedBidAuction.requestSettlement(auctionId);
 
-      // Advance time to allow mock FHE decryption to be ready (mock has 1-10 second delay)
-      await time.increase(15);
-
-      // Finalize - retrieves decrypted values from FHE system
-      await expect(sealedBidAuction.finalizeSettlement(auctionId))
+      await expect(finalizeAuction(sealedBidAuction, auctionId))
         .to.emit(sealedBidAuction, "AuctionSettled")
         .withArgs(auctionId, winner.address, winningAmount);
     });
 
     it("should transfer NFT to winner", async function () {
-      const { sealedBidAuction, auctionNFT, auctionId, winner, winningAmount, tokenId } =
+      const { sealedBidAuction, auctionNFT, auctionId, winner, tokenId } =
         await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       expect(await auctionNFT.ownerOf(tokenId)).to.equal(winner.address);
     });
 
     it("should change status to Settled", async function () {
-      const { sealedBidAuction, auctionId, winner, winningAmount } =
-        await createAuctionReadyForSettlementFixture();
+      const { sealedBidAuction, auctionId } = await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       const auction = await sealedBidAuction.getAuction(auctionId);
       expect(auction.status).to.equal(3); // Status.Settled
@@ -581,8 +588,7 @@ describe("SealedBidAuction", function () {
         await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       const result = await sealedBidAuction.getSettlementResult(auctionId);
       expect(result.winner).to.equal(winner.address);
@@ -590,12 +596,12 @@ describe("SealedBidAuction", function () {
     });
 
     it("should revert if settlement was not requested", async function () {
-      const { sealedBidAuction, auctionId, winner, winningAmount, endTime } =
+      const { sealedBidAuction, auctionId, winner, winningAmount } =
         await createAuctionReadyForSettlementFixture();
 
-      // Try to finalize without requesting first
+      // Call finalizeSettlement directly (settlement never requested) -> guard reverts
       await expect(
-        sealedBidAuction.finalizeSettlement(auctionId)
+        sealedBidAuction.finalizeSettlement(auctionId, winner.address, winningAmount, "0x", "0x")
       ).to.be.revertedWithCustomError(sealedBidAuction, "SettlementNotRequested");
     });
 
@@ -604,70 +610,32 @@ describe("SealedBidAuction", function () {
         await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
-      // Try to finalize again
+      // Status is now Settled, so the status guard rejects a second finalize
       await expect(
-        sealedBidAuction.finalizeSettlement(auctionId)
+        sealedBidAuction.finalizeSettlement(auctionId, winner.address, winningAmount, "0x", "0x")
       ).to.be.revertedWithCustomError(sealedBidAuction, "SettlementNotRequested");
     });
 
-    it("should revert if decryption is not ready yet", async function () {
-      const { sealedBidAuction, auctionId } =
-        await createAuctionReadyForSettlementFixture();
-
-      await sealedBidAuction.requestSettlement(auctionId);
-
-      // In the mock environment, the decryption delay is (block.timestamp % 10) + 1 seconds
-      // We verify via isDecryptionReady (view call doesn't advance time)
-      // The mock has a minimum delay of 1 second, so immediately after requestSettlement
-      // the decryption should not be ready yet
-      const isReady = await sealedBidAuction.isDecryptionReady(auctionId);
-
-      // Note: Due to the way Hardhat advances block timestamps,
-      // a transaction call might advance time enough to make it ready.
-      // We test the view function which doesn't advance time.
-      // If not ready, test the revert; if ready (edge case), skip the revert test
-      if (!isReady) {
-        await expect(
-          sealedBidAuction.finalizeSettlement(auctionId)
-        ).to.be.revertedWithCustomError(sealedBidAuction, "DecryptionNotReady");
-      } else {
-        // Edge case: delay was very short and time advanced enough
-        // Just verify finalization works in this case
-        await sealedBidAuction.finalizeSettlement(auctionId);
-        const auction = await sealedBidAuction.getAuction(auctionId);
-        expect(auction.status).to.equal(3); // Settled
-      }
-    });
-  });
-
-  describe("isDecryptionReady", function () {
-    it("should return false if settlement not requested", async function () {
-      const { sealedBidAuction, auctionId } = await createAuctionWithBidFixture();
-
-      expect(await sealedBidAuction.isDecryptionReady(auctionId)).to.be.false;
-    });
-
-    it("should return false immediately after settlement is requested", async function () {
+    it("should revert with an invalid decryption proof", async function () {
       const { sealedBidAuction, auctionId } = await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
 
-      // Mock FHE has a 1-10 second delay before decryption is ready
-      expect(await sealedBidAuction.isDecryptionReady(auctionId)).to.be.false;
-    });
+      // Obtain valid proofs, then tamper the amount so the signature no longer
+      // matches (verifyDecryptResult returns false -> InvalidDecryptionProof).
+      const p = await getSettlementProofs(sealedBidAuction, auctionId);
 
-    it("should return true after decryption delay has passed", async function () {
-      const { sealedBidAuction, auctionId } = await createAuctionReadyForSettlementFixture();
-
-      await sealedBidAuction.requestSettlement(auctionId);
-
-      // Advance time past the mock FHE decryption delay
-      await time.increase(15);
-
-      expect(await sealedBidAuction.isDecryptionReady(auctionId)).to.be.true;
+      await expect(
+        sealedBidAuction.finalizeSettlement(
+          auctionId,
+          p.winner,
+          p.amount + 1n,
+          p.winnerProof,
+          p.amountProof
+        )
+      ).to.be.revertedWithCustomError(sealedBidAuction, "InvalidDecryptionProof");
     });
   });
 
@@ -677,8 +645,7 @@ describe("SealedBidAuction", function () {
         await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       await expect(sealedBidAuction.connect(loser).claimRefund(auctionId))
         .to.emit(sealedBidAuction, "RefundClaimed")
@@ -690,8 +657,7 @@ describe("SealedBidAuction", function () {
         await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       expect(await sealedBidAuction.hasClaimedRefund(auctionId, loser.address)).to.be.false;
 
@@ -700,22 +666,12 @@ describe("SealedBidAuction", function () {
       expect(await sealedBidAuction.hasClaimedRefund(auctionId, loser.address)).to.be.true;
     });
 
-    it("should allow refund after auction cancellation", async function () {
-      const { sealedBidAuction, auctionToken, bidder1, auctionId, bidAmount } =
-        await createAuctionWithBidFixture();
-
-      // Note: In the current implementation, cancellation is only allowed with 0 bids
-      // This test would need the contract to be modified to allow cancellation with bids
-      // For now, we'll skip this specific scenario
-    });
-
     it("should revert if winner tries to claim refund", async function () {
       const { sealedBidAuction, auctionId, winner } =
         await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       await expect(
         sealedBidAuction.connect(winner).claimRefund(auctionId)
@@ -727,8 +683,7 @@ describe("SealedBidAuction", function () {
         await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       // Claim once
       await sealedBidAuction.connect(loser).claimRefund(auctionId);
@@ -744,8 +699,7 @@ describe("SealedBidAuction", function () {
         await createAuctionReadyForSettlementFixture();
 
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       await expect(
         sealedBidAuction.connect(bidder3).claimRefund(auctionId)
@@ -980,12 +934,31 @@ describe("SealedBidAuction", function () {
           await createAuctionReadyForSettlementFixture();
 
         await sealedBidAuction.requestSettlement(auctionId);
-        await time.increase(15);
-        await sealedBidAuction.finalizeSettlement(auctionId);
+        await finalizeAuction(sealedBidAuction, auctionId);
 
         const result = await sealedBidAuction.getSettlementResult(auctionId);
         expect(result.winner).to.equal(winner.address);
         expect(result.amount).to.equal(winningAmount);
+      });
+    });
+
+    describe("getSettlementCtHashes", function () {
+      it("should revert before settlement is requested", async function () {
+        const { sealedBidAuction, auctionId } = await createAuctionReadyForSettlementFixture();
+
+        await expect(
+          sealedBidAuction.getSettlementCtHashes(auctionId)
+        ).to.be.revertedWithCustomError(sealedBidAuction, "SettlementNotRequested");
+      });
+
+      it("should expose non-zero ctHashes after settlement is requested", async function () {
+        const { sealedBidAuction, auctionId } = await createAuctionReadyForSettlementFixture();
+
+        await sealedBidAuction.requestSettlement(auctionId);
+
+        const [bidderCt, amountCt] = await sealedBidAuction.getSettlementCtHashes(auctionId);
+        expect(bidderCt).to.not.equal(ethers.ZeroHash);
+        expect(amountCt).to.not.equal(ethers.ZeroHash);
       });
     });
   });
@@ -1020,22 +993,18 @@ describe("SealedBidAuction", function () {
       expect(auction.totalBids).to.equal(2);
       expect(auction.status).to.equal(0); // Active
 
-      // Request settlement
+      // Request settlement -> marks encrypted winner/amount allowPublic
       await sealedBidAuction.requestSettlement(auctionId);
       const afterRequest = await sealedBidAuction.getAuction(auctionId);
       expect(afterRequest.status).to.equal(2); // SettlementRequested
 
-      // Check decryption is NOT ready immediately (mock has delay)
-      expect(await sealedBidAuction.isDecryptionReady(auctionId)).to.be.false;
+      // ctHashes are captured and exposed for off-chain decryption
+      const [bidderCt, amountCt] = await sealedBidAuction.getSettlementCtHashes(auctionId);
+      expect(bidderCt).to.not.equal(ethers.ZeroHash);
+      expect(amountCt).to.not.equal(ethers.ZeroHash);
 
-      // Advance time for mock FHE decryption delay
-      await time.increase(15);
-
-      // Check decryption is ready after delay
-      expect(await sealedBidAuction.isDecryptionReady(auctionId)).to.be.true;
-
-      // Finalize settlement - retrieves decrypted values from FHE system
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      // Decrypt off-chain + finalize on-chain with Threshold Network proofs
+      await finalizeAuction(sealedBidAuction, auctionId);
       const afterSettle = await sealedBidAuction.getAuction(auctionId);
       expect(afterSettle.status).to.equal(3); // Settled
 
@@ -1053,7 +1022,7 @@ describe("SealedBidAuction", function () {
     });
 
     it("should handle auction with single bidder", async function () {
-      const { sealedBidAuction, auctionNFT, bidder1, auctionId, endTime, tokenId, bidAmount } =
+      const { sealedBidAuction, auctionNFT, bidder1, auctionId, endTime, tokenId } =
         await createAuctionWithBidFixture();
 
       // Advance past end time
@@ -1061,8 +1030,7 @@ describe("SealedBidAuction", function () {
 
       // Request and finalize settlement
       await sealedBidAuction.requestSettlement(auctionId);
-      await time.increase(15);
-      await sealedBidAuction.finalizeSettlement(auctionId);
+      await finalizeAuction(sealedBidAuction, auctionId);
 
       // Verify single bidder wins
       expect(await auctionNFT.ownerOf(tokenId)).to.equal(bidder1.address);
