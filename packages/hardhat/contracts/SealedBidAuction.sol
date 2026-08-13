@@ -13,10 +13,11 @@ import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {
     IERC721Receiver
 } from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 /// @title SealedBidAuction
 /// @notice A sealed bid auction using FHE for bid privacy
-contract SealedBidAuction is IERC721Receiver {
+contract SealedBidAuction is IERC721Receiver, ReentrancyGuard {
     // ============ Enums ============
 
     enum Status {
@@ -107,6 +108,9 @@ contract SealedBidAuction is IERC721Receiver {
     event RefundClaimed(uint256 indexed auctionId, address indexed bidder);
 
     event AuctionCancelled(uint256 indexed auctionId);
+    
+    // [SECURITY ADDITION]: New event for tracking auctions that end with no genuine winner
+    event AuctionUnsold(uint256 indexed auctionId);
 
     // ============ Errors ============
 
@@ -147,6 +151,7 @@ contract SealedBidAuction is IERC721Receiver {
     /// @param startTime When bidding opens (unix timestamp)
     /// @param endTime When bidding closes (unix timestamp)
     /// @return auctionId The ID of the created auction
+    // [CEI PATCH]: Added nonReentrant to protect external safeTransferFrom interactions
     function createAuction(
         string calldata name,
         address nftContract,
@@ -154,7 +159,7 @@ contract SealedBidAuction is IERC721Receiver {
         address fherc20Token,
         uint256 startTime,
         uint256 endTime
-    ) external returns (uint256 auctionId) {
+    ) external nonReentrant returns (uint256 auctionId) {
         if (bytes(name).length == 0) revert NameRequired();
         if (bytes(name).length > 32) revert NameTooLong();
         if (endTime <= startTime) revert InvalidTimeRange();
@@ -203,10 +208,11 @@ contract SealedBidAuction is IERC721Receiver {
     /// @dev Bidder must call fherc20.setOperator(auctionContract, until) before bidding
     /// @param auctionId The auction to bid on
     /// @param encryptedAmount The encrypted bid amount
+    // [CEI PATCH]: Added nonReentrant for defense-in-depth during confidential transfers
     function bid(
         uint256 auctionId,
         InEuint64 calldata encryptedAmount
-    ) external {
+    ) external nonReentrant {
         Auction storage auction = auctions[auctionId];
 
         if (auction.status != Status.Active) revert AuctionNotActive();
@@ -294,31 +300,48 @@ contract SealedBidAuction is IERC721Receiver {
     /// @param amount The decrypted winning bid amount
     /// @param winnerProof Threshold Network signature over (highestBidderCtHash, winner)
     /// @param amountProof Threshold Network signature over (highestBidCtHash, amount)
+    // [CEI PATCH]: Added nonReentrant. Enforced Checks-Effects-Interactions by writing terminal 
+    // status and decrypted values before any funds or NFTs are transferred.
     function finalizeSettlement(
         uint256 auctionId,
         address winner,
         uint64 amount,
         bytes calldata winnerProof,
         bytes calldata amountProof
-    ) external {
+    ) external nonReentrant {
         Auction storage auction = auctions[auctionId];
 
         if (auction.status != Status.SettlementRequested)
             revert SettlementNotRequested();
 
         // Verify the Threshold Network proofs — reverts on invalid proofs
+        // Bind both cleartexts to the on-chain ciphertexts — never trust caller-supplied values.
         if (!FHE.verifyDecryptResult(auction.highestBidder, winner, winnerProof))
             revert InvalidDecryptionProof();
         if (!FHE.verifyDecryptResult(auction.highestBid, amount, amountProof))
             revert InvalidDecryptionProof();
 
-        // Store decrypted values
+        // ---- Effects (before interactions) ----
         auction.decryptedWinner = winner;
         auction.decryptedAmount = amount;
 
+        // [SECURITY PATCH]: Handle no genuine winner scenario.
+        // FHERC20 transfers silently clamp to 0 if a bidder lacks funds. A malicious or empty
+        // bid would leave highestBidder as address(0). Do NOT touch the ERC721 zero-address 
+        // sink here (which reverts and locks the NFT forever). Treat as no-sale instead.
+        if (winner == address(0)) {
+            auction.status = Status.Cancelled; // Enables claimRefund() for phantom/clamped bidders
+            _returnNftToSeller(auction);       // Interaction, but status is already terminal
+            emit AuctionUnsold(auctionId);
+            return;
+        }
+
+        auction.status = Status.Settled;
+
+        // ---- Interactions ----
+        
         // Transfer winner's deposit to seller (encrypted transfer)
         euint64 winningDeposit = bidderDeposits[auctionId][winner];
-        // Grant the token ACL permission on the deposit amount
         FHE.allow(winningDeposit, auction.fherc20Token);
         FHERC20(auction.fherc20Token).confidentialTransfer(
             auction.seller,
@@ -332,8 +355,6 @@ contract SealedBidAuction is IERC721Receiver {
             auction.tokenId
         );
 
-        auction.status = Status.Settled;
-
         emit AuctionSettled(auctionId, winner, amount);
     }
 
@@ -341,7 +362,8 @@ contract SealedBidAuction is IERC721Receiver {
 
     /// @notice Claim refund for a losing bid
     /// @param auctionId The auction to claim refund from
-    function claimRefund(uint256 auctionId) external {
+    // [CEI PATCH]: Added nonReentrant for defense-in-depth
+    function claimRefund(uint256 auctionId) external nonReentrant {
         Auction storage auction = auctions[auctionId];
 
         if (
@@ -376,23 +398,32 @@ contract SealedBidAuction is IERC721Receiver {
 
     /// @notice Cancel an auction (only seller, only if no bids)
     /// @param auctionId The auction to cancel
-    function cancelAuction(uint256 auctionId) external {
+    // [CEI PATCH]: Added nonReentrant. Enforce effects before external NFT transfer
+    function cancelAuction(uint256 auctionId) external nonReentrant {
         Auction storage auction = auctions[auctionId];
 
         if (msg.sender != auction.seller) revert NotSeller();
         if (auction.status != Status.Active) revert AuctionNotActive();
         if (auction.totalBids > 0) revert AuctionAlreadySettled();
 
+        // ---- Effects ----
         auction.status = Status.Cancelled;
 
-        // Return NFT to seller
+        // ---- Interactions ----
+        _returnNftToSeller(auction);
+
+        emit AuctionCancelled(auctionId);
+    }
+
+    // ============ Internal Helpers ============
+
+    /// @dev Single audited exit for returning custody to the seller.
+    function _returnNftToSeller(Auction storage auction) private {
         IERC721(auction.nftContract).safeTransferFrom(
             address(this),
             auction.seller,
             auction.tokenId
         );
-
-        emit AuctionCancelled(auctionId);
     }
 
     // ============ View Functions ============
